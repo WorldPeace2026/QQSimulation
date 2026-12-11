@@ -1,6 +1,5 @@
 ﻿using System;
 using System.Collections.Generic;
-using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -8,24 +7,25 @@ using System.Threading.Tasks;
 
 namespace QQServer
 {
+    /// <summary>
+    /// TCP 通讯服务端：管理多客户端并发会话、5 字节定长头防粘包拆帧与定向转发
+    /// </summary>
     public class SocketServer
     {
-        // 1. 贴上允许为空的标签 '?'
         private Socket? _serverSocket;
+        private readonly object _clientLock = new object();
+        private readonly Dictionary<string, Socket> _clientDic = new Dictionary<string, Socket>();
 
-        // 2. 事件也可能没人订阅，所以加上 '?'
         public event Action<string>? OnClientConnected;
         public event Action<string, string>? OnDataReceived;
-        // 建一个电话簿。左边存客户IP(string)，右边存对应的物理插头(Socket)
-        private Dictionary<string, Socket> _clientDic = new Dictionary<string, Socket>();
+
         public void Start(string ipAddress, int port)
         {
             _serverSocket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
-            IPAddress ip = IPAddress.Parse(ipAddress);
-            IPEndPoint point = new IPEndPoint(ip, port);
+            IPEndPoint point = new IPEndPoint(IPAddress.Parse(ipAddress), port);
 
             _serverSocket.Bind(point);
-            _serverSocket.Listen(10);
+            _serverSocket.Listen(64);
 
             Task.Run(() => AcceptClients());
         }
@@ -34,78 +34,100 @@ namespace QQServer
         {
             while (true)
             {
-                // 如果 _serverSocket 是空的，下面这句会报错，但我们在 Start 里已经给它赋值了
-    
                 Socket clientSocket = _serverSocket!.Accept();
+                string clientIP = clientSocket.RemoteEndPoint?.ToString() ?? "Unknown";
 
-                //  【防呆设计】：?. 的意思是如果有地址就转字符串，如果没有，就执行 ?? 后面的默认值
-                string clientIP = clientSocket.RemoteEndPoint?.ToString() ?? "未知地址";
+                lock (_clientLock)
+                {
+                    _clientDic[clientIP] = clientSocket;
+                }
 
                 OnClientConnected?.Invoke(clientIP);
-                //客户一连进来，立刻把他的 IP 和插头登记到电话簿里
-                if (!_clientDic.ContainsKey(clientIP))
-                {
-                    _clientDic.Add(clientIP, clientSocket);
-                }
                 Task.Run(() => ReceiveFromClient(clientSocket, clientIP));
             }
         }
+
         public void SendToClient(string targetIP, string msg)
         {
-            // 去电话簿里查，有没有这个 IP
-            if (_clientDic.ContainsKey(targetIP))
+            Socket? targetSocket = null;
+            lock (_clientLock)
             {
-                // 查到了！把他的插头拿出来
-                Socket targetSocket = _clientDic[targetIP];
+                _clientDic.TryGetValue(targetIP, out targetSocket);
+            }
 
-                // 按照协议，把字符串打包成 byte[] 并发送（这里为了简便先直接发UTF8，你后期可以加上长度防粘包）
+            if (targetSocket != null && targetSocket.Connected)
+            {
                 byte[] textBytes = Encoding.UTF8.GetBytes(msg);
-                byte[] buffer = new byte[textBytes.Length + 5];
-                buffer[0] = 0; // 0代表文本类型
-                BitConverter.GetBytes(textBytes.Length).CopyTo(buffer, 1);
-                textBytes.CopyTo(buffer, 5);
+                byte[] frame = new byte[textBytes.Length + 5];
+                frame[0] = 0x00;
+                Buffer.BlockCopy(BitConverter.GetBytes(textBytes.Length), 0, frame, 1, 4);
+                Buffer.BlockCopy(textBytes, 0, frame, 5, textBytes.Length);
 
-                targetSocket.Send(buffer); // 物理发送！
-                                           // 【探针1】：如果代码真的走到了这里，必须在黑框框里打印出来！
-                Console.WriteLine($"[探针1] 成功向客户 {targetIP} 回发了消息！");
+                targetSocket.Send(frame);
+                Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] 已向客户端 {targetIP} 下发数据帧 ({frame.Length} Bytes)");
             }
             else
             {
-                // 【探针2】：如果电话簿里没找到这个人，必须报警！
-                Console.WriteLine($"[探针2警告] 电话簿里找不到IP：{targetIP}，无法回发！");
+                Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] 目标会话 {targetIP} 不在线，跳过下发");
             }
         }
+
         private void ReceiveFromClient(Socket dedicatedSocket, string clientIP)
         {
-            byte[] buffer = new byte[1024 * 1024];
+            byte[] recvChunk = new byte[64 * 1024];
             List<byte> cache = new List<byte>();
 
-            while (true)
+            try
             {
-                try
+                while (true)
                 {
-                    int length = dedicatedSocket.Receive(buffer);
-                    if (length == 0) break;
+                    int length = dedicatedSocket.Receive(recvChunk);
+                    if (length <= 0)
+                    {
+                        break;
+                    }
 
-                    cache.AddRange(buffer.Take(length));
+                    for (int i = 0; i < length; i++)
+                    {
+                        cache.Add(recvChunk[i]);
+                    }
 
                     while (cache.Count >= 5)
                     {
-                        int len = BitConverter.ToInt32(cache.ToArray(), 1);
-                        int totalLen = len + 1 + 4;
-                        if (totalLen > cache.Count) break;
+                        byte[] lenBytes = new byte[4] { cache[1], cache[2], cache[3], cache[4] };
+                        int payloadLen = BitConverter.ToInt32(lenBytes, 0);
+                        if (payloadLen < 0 || payloadLen > 16 * 1024 * 1024)
+                        {
+                            cache.Clear();
+                            break;
+                        }
 
-                        string msg = Encoding.UTF8.GetString(cache.ToArray(), 5, len);
+                        int totalLen = 5 + payloadLen;
+                        if (cache.Count < totalLen)
+                        {
+                            break;
+                        }
 
+                        byte[] payload = cache.GetRange(5, payloadLen).ToArray();
+                        string msg = Encoding.UTF8.GetString(payload);
                         OnDataReceived?.Invoke(clientIP, msg);
 
                         cache.RemoveRange(0, totalLen);
                     }
                 }
-                catch
+            }
+            catch
+            {
+                // 客户端异常断连，交由 finally 回收句柄
+            }
+            finally
+            {
+                lock (_clientLock)
                 {
-                    break;
+                    _clientDic.Remove(clientIP);
                 }
+                try { dedicatedSocket.Close(); } catch { }
+                Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] 会话已断开并回收：{clientIP}");
             }
         }
     }

@@ -1,118 +1,119 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.Net.Sockets;
-using System.Runtime.Remoting.Messaging;
 using System.Text;
 using System.Threading.Tasks;
-using System.Collections.Generic;
-using System.Linq;
-using Org.BouncyCastle.Crypto.Paddings;
 
 namespace QQSimulation
 {
+    /// <summary>
+    /// 客户端 TCP 通信层：基于 5 字节定长包头（1B 类型 + 4B 长度）防粘包协议与事件发布机制
+    /// </summary>
     public class SocketNetwork
     {
-        // 【核心解耦：事件大喇叭】
-        // 任何人（界面、数据库）只要订阅了这个喇叭，收到消息就会被通知。
+        public const byte FrameTypeText = 0x00;
+        public const byte FrameTypeImage = 0x01;
+        public const byte FrameTypeEmoji = 0x02;
+
         public event Action<string> OnMessageReceived;
 
-        // 底层网络插头
         private Socket _socket;
 
-        // 对外暴露的连接方法（供界面的“登录”按钮调用）
+        public bool IsConnected => _socket != null && _socket.Connected;
+
         public void ConnectToServer(string ip, int port)
         {
             try
             {
-                // 1. 在内存造一个 TCP 插头
                 _socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
-
-                // 2. 物理连接服务器的三次握手（这里会卡顿一瞬间，实战中最好也放进后台线程）
                 _socket.Connect(ip, port);
-
-                // 3. 握手成功！立刻派一个“临时工线程”去死等数据
                 Task.Run(() => StartReceiving());
             }
             catch (Exception ex)
             {
-                // 连接失败（比如服务器没开，或者 IP 写错了）
-                throw new Exception("连接服务器失败：" + ex.Message);
+                throw new Exception("连接服务器失败：" + ex.Message, ex);
             }
         }
 
-        // 这是一个跑在【后台临时工线程】里的死循环方法，绝对不会卡死主界面
         private void StartReceiving()
         {
-            // 准备一个接水的盆（1MB 大小）
-            byte[] _streamBf = new byte[1024 * 1024];
+            byte[] recvChunk = new byte[64 * 1024];
             List<byte> buffer = new List<byte>();
+
             while (true)
             {
                 try
                 {
-                    // 【物理阻塞点】：线程跑到这里会进入休眠（0 CPU 占用）。
-                    // 直到网卡收到了真实的电信号，操作系统才会把它叫醒。
-                    int length = _socket.Receive(_streamBf);
-                    if (length == 0) break;
-                    // TCP 规则：收到 0 字节，说明对方正常断开了连接
-                    buffer.AddRange(_streamBf.Take(length).ToArray());
-                    while (buffer.Count >= 5)
+                    int length = _socket.Receive(recvChunk);
+                    if (length <= 0)
                     {
-                        int realLen = BitConverter.ToInt32(buffer.ToArray(), 1);//这里要不要写int realLen = BitConverter.ToInt32.ToArray(buffer, 1);
-                        int totalLen = realLen + 5;
-                        if (totalLen > buffer.Count) break;
-                        byte msgType = buffer[0];
-                        if (msgType == 0)
-                        {
-
-                            string msg = Encoding.UTF8.GetString(buffer.Skip(5).Take(realLen).ToArray());
-                            System.Windows.Forms.MessageBox.Show("【探针3响了】底层网卡收到服务器回传：\n" + msg);
-                            OnMessageReceived?.Invoke(msg);
-                           }
-                        else if(msgType == 1) 
-                        {
-                        //暂时把图片设为1吧，可能后续还要表情
-                        }
-                        else if (msgType == 2)
-                        {
-                            //表情
-
-                        }
-                        buffer.RemoveRange(0, totalLen);
+                        break;
                     }
 
-                    // 触发大喇叭！把消息喊出去
-                    // （?. 确保如果没人监听大喇叭，程序也不会崩溃）
+                    for (int i = 0; i < length; i++)
+                    {
+                        buffer.Add(recvChunk[i]);
+                    }
 
+                    // 循环拆帧：至少凑齐 5 字节包头（1B MsgType + 4B PayloadLength）
+                    while (buffer.Count >= 5)
+                    {
+                        byte[] header = new byte[4] { buffer[1], buffer[2], buffer[3], buffer[4] };
+                        int payloadLen = BitConverter.ToInt32(header, 0);
+                        if (payloadLen < 0 || payloadLen > 16 * 1024 * 1024)
+                        {
+                            buffer.Clear();
+                            break;
+                        }
+
+                        int totalFrameLen = 5 + payloadLen;
+                        if (buffer.Count < totalFrameLen)
+                        {
+                            // 半包等待下一帧到达
+                            break;
+                        }
+
+                        byte msgType = buffer[0];
+                        if (msgType == FrameTypeText)
+                        {
+                            byte[] payload = buffer.GetRange(5, payloadLen).ToArray();
+                            string msg = Encoding.UTF8.GetString(payload);
+                            OnMessageReceived?.Invoke(msg);
+                        }
+
+                        buffer.RemoveRange(0, totalFrameLen);
+                    }
                 }
                 catch
                 {
-                    // 发生了意外断开（如网线被拔出）
                     break;
                 }
             }
         }
+
         public void SendMessage(string msg)
         {
-           
-                try
-                {
-                    byte[] textBytes = Encoding.UTF8.GetBytes(msg);
-                    //制造标签
-                    int length = textBytes.Length;
-                    byte[] lenBytes = BitConverter.GetBytes(length);
-                    byte[] buffer = new byte[length+5];
-                    //^^^^^^^^^^^^^^^^^^^^^^^^^^^^拼接……………………………………………………………………^
-                    buffer[0] = 0;
-                    //0字头是消息文本的意思
-                    lenBytes.CopyTo(buffer, 1);
-                    textBytes.CopyTo(buffer, 5);
-                    _socket.Send(buffer);
-                }
-                catch (Exception ex)
-                {
-                    throw new Exception("发送数据失败：" + ex.Message);
-                }
+            if (!IsConnected)
+            {
+                throw new InvalidOperationException("当前未连接至通讯服务端。");
+            }
 
+            try
+            {
+                byte[] textBytes = Encoding.UTF8.GetBytes(msg ?? string.Empty);
+                byte[] lenBytes = BitConverter.GetBytes(textBytes.Length);
+                byte[] frame = new byte[5 + textBytes.Length];
+
+                frame[0] = FrameTypeText;
+                Buffer.BlockCopy(lenBytes, 0, frame, 1, 4);
+                Buffer.BlockCopy(textBytes, 0, frame, 5, textBytes.Length);
+
+                _socket.Send(frame);
+            }
+            catch (Exception ex)
+            {
+                throw new Exception("发送数据失败：" + ex.Message, ex);
             }
         }
     }
+}

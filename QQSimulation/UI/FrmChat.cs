@@ -50,27 +50,27 @@ namespace QQSimulation.UI
         }
         private void FrmChat_Load(object sender, EventArgs e)
         {
-           if(_net != null)
+            if (_net != null)
             {
                 _net.OnMessageReceived += this.ReceiveMsg;
+                this.Disposed += (s, args) => _net.OnMessageReceived -= this.ReceiveMsg;
             }
         }
-     
+
         private void btn_Send_Click(object sender, EventArgs e)
         {
             string msg = this.txt_Input.Text;
-            //防呆空发送
-            if(string.IsNullOrWhiteSpace(msg))
+            if (string.IsNullOrWhiteSpace(msg))
             {
                 MessageBox.Show("不能发送空消息！");
                 this.txt_Input.Text = "";
                 this.txt_Input.Focus();
                 return;
-
             }
-            //调用委托
+
+            this.rtb_History.AppendText($"[我 -> {targetDeviceName}] {DateTime.Now:HH:mm:ss}\r\n{msg}\r\n\r\n");
+            this.rtb_History.ScrollToCaret();
             this._sendAction(msg);
-            //清空输入框
             this.txt_Input.Text = "";
         }
         private int _minHeight;//初始的单行高度
